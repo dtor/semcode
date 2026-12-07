@@ -194,17 +194,12 @@ async fn fetch_lore_manifest_from_url(url: &str) -> Result<serde_json::Value> {
     Ok(manifest)
 }
 
-/// Resolve a lore list name to a full git URL
-fn resolve_lore_url(lore_arg: &str, manifest: &serde_json::Value) -> Result<String> {
-    // Parse the list name and optional archive number
-    let (list_name, archive_num) = if let Some(slash_pos) = lore_arg.find('/') {
-        let (name, num) = lore_arg.split_at(slash_pos);
-        let num = num.trim_start_matches('/');
-        (name, Some(num))
-    } else {
-        (lore_arg, None)
-    };
-
+/// Return all `(archive_num, url)` entries for `list_name` in the lore.kernel.org
+/// manifest, sorted ascending by `archive_num`.
+fn list_manifest_lore_archives(
+    list_name: &str,
+    manifest: &serde_json::Value,
+) -> Result<Vec<(u32, String)>> {
     // The manifest structure has keys like "/lkml/git/0.git", "/lkml/git/1.git", etc.
     let lists = manifest
         .as_object()
@@ -214,7 +209,7 @@ fn resolve_lore_url(lore_arg: &str, manifest: &serde_json::Value) -> Result<Stri
     let pattern = format!("/{}/git/", list_name);
     let mut matching_archives: Vec<(u32, String)> = Vec::new();
 
-    for (key, _value) in lists.iter() {
+    for key in lists.keys() {
         if key.starts_with(&pattern) && key.ends_with(".git") {
             // Extract the archive number from the path
             // Example: "/lkml/git/17.git" -> extract "17"
@@ -230,15 +225,50 @@ fn resolve_lore_url(lore_arg: &str, manifest: &serde_json::Value) -> Result<Stri
         }
     }
 
+    matching_archives.sort_by_key(|(num, _)| *num);
+    Ok(matching_archives)
+}
+
+/// Extract the set of mailing list names present in a lore.kernel.org manifest.
+fn manifest_list_names(manifest: &serde_json::Value) -> HashSet<String> {
+    let Some(lists) = manifest.as_object() else {
+        return HashSet::new();
+    };
+
+    lists
+        .keys()
+        .filter_map(|key| {
+            let rest = key.strip_prefix('/')?;
+            let (list_name, tail) = rest.split_once("/git/")?;
+            let num_str = tail.strip_suffix(".git")?;
+            if !list_name.is_empty() && num_str.parse::<u32>().is_ok() {
+                Some(list_name.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Resolve a lore list name to a full git URL
+fn resolve_lore_url(lore_arg: &str, manifest: &serde_json::Value) -> Result<String> {
+    // Parse the list name and optional archive number
+    let (list_name, archive_num) = if let Some(slash_pos) = lore_arg.find('/') {
+        let (name, num) = lore_arg.split_at(slash_pos);
+        let num = num.trim_start_matches('/');
+        (name, Some(num))
+    } else {
+        (lore_arg, None)
+    };
+
+    let matching_archives = list_manifest_lore_archives(list_name, manifest)?;
+
     if matching_archives.is_empty() {
         return Err(anyhow::anyhow!(
             "List '{}' not found in manifest. Check available lists with SEMCODE_DEBUG=debug",
             list_name
         ));
     }
-
-    // Sort by archive number
-    matching_archives.sort_by_key(|(num, _)| *num);
 
     if let Some(num) = archive_num {
         // Specific archive requested
@@ -526,12 +556,12 @@ fn parse_lore_archive_path(archive_path: &Path, lore_base: &Path) -> Option<(Str
 }
 
 /// Check for new lore archives available on lore.kernel.org that are not locally cached.
-/// Returns a list of (list_name, new_archive_numbers) for lists with newer archives.
+/// Returns a list of `(list_name, Vec<(archive_number, url)>)` for lists with newer archives.
 fn find_new_lore_archives(
     local_archives: &[PathBuf],
     lore_base: &Path,
     manifest: &serde_json::Value,
-) -> Vec<(String, Vec<u32>)> {
+) -> Vec<(String, Vec<(u32, String)>)> {
     use std::collections::HashMap;
 
     // Build a map of list_name -> max local archive number
@@ -553,36 +583,17 @@ fn find_new_lore_archives(
         return Vec::new();
     }
 
-    let lists = match manifest.as_object() {
-        Some(obj) => obj,
-        None => return Vec::new(),
-    };
-
-    let mut new_archives: Vec<(String, Vec<u32>)> = Vec::new();
+    let mut new_archives: Vec<(String, Vec<(u32, String)>)> = Vec::new();
 
     for (list_name, max_local) in &local_max {
-        // Find all archives for this list in the manifest
-        let pattern = format!("/{}/git/", list_name);
-        let mut remote_archives: Vec<u32> = Vec::new();
-
-        for key in lists.keys() {
-            if key.starts_with(&pattern) && key.ends_with(".git") {
-                if let Some(num_str) = key
-                    .strip_prefix(&pattern)
-                    .and_then(|s| s.strip_suffix(".git"))
-                {
-                    if let Ok(num) = num_str.parse::<u32>() {
-                        if num > *max_local {
-                            remote_archives.push(num);
-                        }
-                    }
-                }
+        if let Ok(remote_archives) = list_manifest_lore_archives(list_name, manifest) {
+            let newer: Vec<(u32, String)> = remote_archives
+                .into_iter()
+                .filter(|(num, _)| *num > *max_local)
+                .collect();
+            if !newer.is_empty() {
+                new_archives.push((list_name.clone(), newer));
             }
-        }
-
-        if !remote_archives.is_empty() {
-            remote_archives.sort();
-            new_archives.push((list_name.clone(), remote_archives));
         }
     }
 
@@ -675,13 +686,8 @@ const LORE_REPACK_THRESHOLD: usize = 20;
 /// delay the report of a failure either. A failure of the rollup is
 /// reported and the run carries on, since an archive that keeps its
 /// packs stays correct and only searches more slowly.
-async fn repack_lore_archive(
-    args: &Args,
-    archive_path: PathBuf,
-    display_name: &str,
-    indexed: &Result<LoreIndexResult>,
-) {
-    if args.no_lore_repack || indexed.is_err() {
+async fn repack_lore_archive(args: &Args, archive_path: PathBuf, display_name: &str) {
+    if args.no_lore_repack {
         return;
     }
     let outcome = tokio::task::spawn_blocking(move || {
@@ -718,6 +724,259 @@ struct LoreIndexResult {
     /// Zero means the archive was already current.
     new_commits: usize,
     total_emails: usize,
+}
+
+/// Shared execution parameters across all archives in a lore indexing run.
+struct LoreRunContext<'a> {
+    args: &'a Args,
+    database_path: &'a str,
+    db_manager: &'a Arc<DatabaseManager>,
+    batch_size: usize,
+    num_workers: usize,
+    known_ids: &'a KnownLoreIds,
+}
+
+/// Status of a completely indexed `<list>/<num>` lore shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoreShardStatus {
+    list_name: String,
+    shard_num: u32,
+}
+
+/// Aggregated statistics, reports, and per-shard statuses across a lore refresh run.
+#[derive(Default)]
+struct LoreRefreshStats {
+    archives_processed: usize,
+    total_new_emails: usize,
+    total_emails_all_archives: usize,
+    archive_reports: Vec<ArchiveReport>,
+    lists_with_errors: HashSet<String>,
+    shard_statuses: Vec<LoreShardStatus>,
+    manifest_lists: Option<HashSet<String>>,
+}
+
+impl LoreRefreshStats {
+    /// Record the outcome of refreshing or indexing a single archive or shard.
+    fn record_archive_outcome(
+        &mut self,
+        display_name: String,
+        shard: Option<LoreShardStatus>,
+        outcome: Result<LoreIndexResult>,
+    ) {
+        match &outcome {
+            Ok(index_result) => {
+                self.total_new_emails += index_result.new_emails;
+                self.total_emails_all_archives += index_result.total_emails;
+                self.archives_processed += 1;
+
+                if let Some(shard) = shard {
+                    self.shard_statuses.push(shard);
+                }
+            }
+            Err(e) => {
+                self.total_new_emails += appended_before_failure(e);
+                if let Some(shard) = shard {
+                    self.lists_with_errors.insert(shard.list_name);
+                }
+            }
+        }
+        self.archive_reports
+            .push(archive_report(display_name, &outcome));
+    }
+}
+
+/// Clone a lore archive (if not already cloned) and index its commits.
+async fn clone_and_index_lore_archive(
+    ctx: &LoreRunContext<'_>,
+    lore_url: &str,
+    display_name: &str,
+) -> Result<LoreIndexResult> {
+    let clone_path = clone_lore_repository(lore_url, ctx.database_path).await?;
+    info!("Lore archive cloned to: {}", clone_path.display());
+
+    let lore_repo = gix::open(&clone_path)
+        .map_err(|e| anyhow::anyhow!("Error opening repository {}: {}", clone_path.display(), e))?;
+
+    let index_result = index_lore_archive(
+        lore_repo,
+        &clone_path,
+        display_name,
+        ctx.db_manager,
+        ctx.batch_size,
+        ctx.num_workers,
+        ctx.args.db_threads,
+        ctx.known_ids,
+    )
+    .await;
+
+    if index_result.is_ok() {
+        repack_lore_archive(ctx.args, clone_path, display_name).await;
+    }
+    index_result
+}
+
+/// Remove local git clone directories for superseded shards (`< max_num`) of a mailing list
+/// once:
+/// 1. `manifest.js.gz` was fetched in this run and contains the mailing list, AND
+/// 2. New shards (`> old_num`) from `manifest.js.gz` were checked and cloned before
+///    fetching the superseded shards (guaranteeing the superseded shards were already
+///    permanently sealed on `lore.kernel.org` prior to `git fetch`), AND
+/// 3. Every shard for the list in this run fetched/cloned and indexed completely
+///    with no errors or `LoreIndexIncomplete` (`!lists_with_errors.contains(list_name)`), AND
+/// 4. A newer shard (`max_num > shard_num`) is present and completely indexed.
+///
+/// Note: This only deletes the local git clone under `<db_path>/lore/<list_name>/<old_num>`;
+/// all indexed emails remain permanently stored in the LanceDB `lore` table.
+fn retire_superseded_lore_archives(
+    lore_base: &Path,
+    shard_statuses: &[LoreShardStatus],
+    lists_with_errors: &HashSet<String>,
+    manifest_lists: Option<&HashSet<String>>,
+) {
+    let Some(manifest_lists) = manifest_lists else {
+        return;
+    };
+
+    let mut by_list: std::collections::HashMap<&str, Vec<&LoreShardStatus>> =
+        std::collections::HashMap::new();
+    for status in shard_statuses {
+        by_list
+            .entry(status.list_name.as_str())
+            .or_default()
+            .push(status);
+    }
+
+    for (list_name, shards) in by_list {
+        if !manifest_lists.contains(list_name) || lists_with_errors.contains(list_name) {
+            continue;
+        }
+
+        let Some(max_num) = shards.iter().map(|s| s.shard_num).max() else {
+            continue;
+        };
+
+        for shard in shards {
+            if shard.shard_num < max_num {
+                let shard_path = lore_base.join(list_name).join(shard.shard_num.to_string());
+                if !shard_path.exists() {
+                    continue;
+                }
+
+                println!(
+                    "Retiring superseded lore archive: {}/{} (verified complete)",
+                    list_name, shard.shard_num
+                );
+                if let Err(e) = std::fs::remove_dir_all(&shard_path) {
+                    eprintln!(
+                        "Warning: Failed to remove superseded archive {}: {}",
+                        shard_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Compact lore tables and update/optimize FTS indices after new emails are indexed.
+async fn compact_and_optimize_lore_tables(db_manager: &DatabaseManager) {
+    // Compact only lore tables.  The full optimize_database()
+    // method processes every table in the database including
+    // code-index tables and content shards that a lore run
+    // never touches.  On memory-constrained systems the
+    // combined working set triggers the OOM killer.
+    println!("\nCompacting lore tables...");
+    match db_manager.compact_lore_tables().await {
+        Ok(true) => println!("Lore table compaction completed successfully"),
+        Ok(false) => {}
+        Err(e) => error!("Failed to compact lore tables: {}", e),
+    }
+
+    // Create FTS indices on first run; merge new rows on
+    // subsequent runs.  LanceDB's native FTS engine serves
+    // unindexed rows via brute-force fallback, so queries
+    // remain correct before optimize completes.
+    println!("\nUpdating FTS indices for lore table...");
+    match db_manager.ensure_lore_fts_indices().await {
+        Ok(_) => {}
+        Err(e) => eprintln!("Warning: Failed to ensure FTS indices: {}", e),
+    }
+    match db_manager.optimize_lore_fts_indices().await {
+        Ok(true) => println!("FTS indices updated successfully"),
+        Ok(false) => {}
+        Err(e) => eprintln!("Warning: Failed to optimize FTS indices: {}", e),
+    }
+}
+
+/// Check `lore.kernel.org` manifest for newly created shards of tracked mailing lists,
+/// clone and index them, and return their `LoreRefreshStats`.
+async fn sync_new_lore_archives(
+    ctx: &LoreRunContext<'_>,
+    archive_paths: &[PathBuf],
+    lore_base: &Path,
+) -> LoreRefreshStats {
+    let mut stats = LoreRefreshStats::default();
+
+    println!("\nChecking for new lore archives...");
+    let manifest = match fetch_lore_manifest().await {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("Could not check for new archives: {}", e);
+            println!(
+                "Note: Could not fetch lore manifest to check for new archives: {}",
+                e
+            );
+            return stats;
+        }
+    };
+
+    stats.manifest_lists = Some(manifest_list_names(&manifest));
+
+    let new_archives = find_new_lore_archives(archive_paths, lore_base, &manifest);
+    if new_archives.is_empty() {
+        println!("All tracked mailing lists are up to date.");
+        return stats;
+    }
+
+    println!(
+        "\n{}",
+        "New archives available on lore.kernel.org (auto-indexing):".yellow()
+    );
+    for (list_name, archive_entries) in &new_archives {
+        let nums_str: Vec<String> = archive_entries.iter().map(|(n, _)| n.to_string()).collect();
+        println!("  {}: archive(s) {}", list_name.cyan(), nums_str.join(", "));
+    }
+
+    for (list_name, archive_entries) in &new_archives {
+        for (num, lore_url) in archive_entries {
+            let display_name = format!("{}/{}", list_name, num);
+
+            println!(
+                "\n=== Cloning and indexing new lore archive: {} ===",
+                display_name
+            );
+            info!("Cloning and indexing new lore archive: {}", display_name);
+
+            let outcome = clone_and_index_lore_archive(ctx, lore_url, &display_name).await;
+            let failed = outcome.is_err();
+            if let Err(ref e) = outcome {
+                eprintln!("Error processing {}: {:#}", display_name, e);
+            }
+            stats.record_archive_outcome(
+                display_name,
+                Some(LoreShardStatus {
+                    list_name: list_name.clone(),
+                    shard_num: *num,
+                }),
+                outcome,
+            );
+            if failed {
+                break;
+            }
+        }
+    }
+
+    stats
 }
 
 /// The report entry for one archive. An archive is current when it had no
@@ -1461,59 +1720,33 @@ async fn async_main() -> Result<()> {
             let mut total_emails_all_archives = 0usize;
             let mut archive_reports: Vec<ArchiveReport> = Vec::with_capacity(lore_args.len());
             let known_ids = KnownLoreIds::new();
+            let ctx = LoreRunContext {
+                args: &args,
+                database_path: &database_path,
+                db_manager: &db_manager,
+                batch_size,
+                num_workers,
+                known_ids: &known_ids,
+            };
 
             // Process each lore archive
             for &lore_url in &lore_args {
                 println!("\n=== Processing lore archive: {} ===", lore_url);
                 info!("Processing lore archive: {}", lore_url);
 
-                // Clone the repository
-                let clone_path = match clone_lore_repository(lore_url, &database_path).await {
-                    Ok(path) => path,
-                    Err(e) => {
-                        eprintln!("Error cloning {}: {:#}", lore_url, e);
-                        archive_reports.push(failed_archive(lore_url.clone(), &e));
-                        continue;
-                    }
-                };
-                info!("Lore archive cloned to: {}", clone_path.display());
+                let outcome = clone_and_index_lore_archive(&ctx, lore_url, lore_url).await;
 
-                // Open the repository
-                let lore_repo = match gix::discover(&clone_path) {
-                    Ok(repo) => repo,
-                    Err(e) => {
-                        eprintln!("Error opening repository {}: {}", clone_path.display(), e);
-                        archive_reports.push(failed_archive(lore_url.clone(), &e.into()));
-                        continue;
-                    }
-                };
-
-                // Index the archive using the shared function
-                let index_result = index_lore_archive(
-                    lore_repo,
-                    &clone_path,
-                    lore_url,
-                    &db_manager,
-                    batch_size,
-                    num_workers,
-                    args.db_threads,
-                    &known_ids,
-                )
-                .await;
-
-                repack_lore_archive(&args, clone_path, lore_url, &index_result).await;
-
-                match &index_result {
+                match &outcome {
                     Ok(result) => {
                         total_new_emails += result.new_emails;
                         total_emails_all_archives += result.total_emails;
                     }
                     Err(e) => {
-                        eprintln!("Error indexing {}: {}", lore_url, e);
+                        eprintln!("Error processing {}: {:#}", lore_url, e);
                         total_new_emails += appended_before_failure(e);
                     }
                 }
-                archive_reports.push(archive_report(lore_url.clone(), &index_result));
+                archive_reports.push(archive_report(lore_url.clone(), &outcome));
             }
             // One string per stored email: free it before compaction.
             drop(known_ids);
@@ -1539,32 +1772,7 @@ async fn async_main() -> Result<()> {
             let failure = lore_failure(&archive_reports, "failed");
 
             if total_new_emails > 0 {
-                // Compact only lore tables.  The full optimize_database()
-                // method processes every table in the database including
-                // code-index tables and content shards that a lore run
-                // never touches.  On memory-constrained systems the
-                // combined working set triggers the OOM killer.
-                println!("\nCompacting lore tables...");
-                match db_manager.compact_lore_tables().await {
-                    Ok(true) => println!("Lore table compaction completed successfully"),
-                    Ok(false) => {}
-                    Err(e) => error!("Failed to compact lore tables: {}", e),
-                }
-
-                // Create FTS indices on first run; merge new rows on
-                // subsequent runs.  LanceDB's native FTS engine serves
-                // unindexed rows via brute-force fallback, so queries
-                // remain correct before optimize completes.
-                println!("\nUpdating FTS indices for lore table...");
-                match db_manager.ensure_lore_fts_indices().await {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Warning: Failed to ensure FTS indices: {}", e),
-                }
-                match db_manager.optimize_lore_fts_indices().await {
-                    Ok(true) => println!("FTS indices updated successfully"),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("Warning: Failed to optimize FTS indices: {}", e),
-                }
+                compact_and_optimize_lore_tables(&db_manager).await;
             }
 
             println!("\nTo query this database, run:");
@@ -1599,14 +1807,20 @@ async fn async_main() -> Result<()> {
             let lore_base = PathBuf::from(&database_path).join("lore");
             // Keep a copy of archive paths for checking new archives later
             let archive_paths: Vec<PathBuf> = archives.to_vec();
-            let archives_with_names: Vec<(PathBuf, String)> = archives
+            let archives_with_names: Vec<(PathBuf, String, Option<LoreShardStatus>)> = archives
                 .into_iter()
                 .map(|archive| {
                     let display_name = archive
                         .strip_prefix(&lore_base)
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| archive.display().to_string());
-                    (archive, display_name)
+                    let shard = parse_lore_archive_path(&archive, &lore_base).map(
+                        |(list_name, shard_num)| LoreShardStatus {
+                            list_name,
+                            shard_num,
+                        },
+                    );
+                    (archive, display_name, shard)
                 })
                 .collect();
 
@@ -1614,7 +1828,7 @@ async fn async_main() -> Result<()> {
                 "Found {} lore archive(s) to refresh:",
                 archives_with_names.len()
             );
-            for (_, display_name) in &archives_with_names {
+            for (_, display_name, _) in &archives_with_names {
                 println!("  - {}", display_name);
             }
             println!();
@@ -1630,68 +1844,71 @@ async fn async_main() -> Result<()> {
             let batch_size = 1024;
             let num_workers = num_cpus::get().min(MAX_THREADS);
             let db_threads = args.db_threads;
-            let total_archives = archives_with_names.len();
 
             // Process archives sequentially.  LanceDB merge_insert
             // uses a shared DataFusion memory pool, and concurrent
             // pipelines writing large lore emails exhaust it,
             // causing both to stall indefinitely.
-            let mut results: Vec<Result<(String, LoreIndexResult), (String, anyhow::Error)>> =
-                Vec::with_capacity(total_archives);
             let known_ids = KnownLoreIds::new();
+            let ctx = LoreRunContext {
+                args: &args,
+                database_path: &database_path,
+                db_manager: &db_manager,
+                batch_size,
+                num_workers,
+                known_ids: &known_ids,
+            };
 
-            for (archive_path, display_name) in archives_with_names {
+            // Check for new archives on lore.kernel.org FIRST before fetching
+            // existing shards. Because public-inbox v2 permanently seals shard M
+            // once shard N > M is created, discovering N before calling git fetch
+            // on M guarantees that M's fetch retrieves its final commits.
+            let mut stats = sync_new_lore_archives(&ctx, &archive_paths, &lore_base).await;
+            let mut repack_candidates: Vec<(PathBuf, String)> = Vec::new();
+
+            for (archive_path, display_name, shard) in archives_with_names {
                 println!("\n=== Refreshing lore archive: {} ===", display_name);
                 println!("[{}] Fetching updates from remote...", display_name);
 
-                let lore_repo = match fetch_lore_archive(archive_path.clone()).await {
-                    Ok(repo) => repo,
-                    Err(e) => {
-                        results.push(Err((display_name, e)));
-                        continue;
+                let outcome = match fetch_lore_archive(archive_path.clone()).await {
+                    Ok(lore_repo) => {
+                        index_lore_archive(
+                            lore_repo,
+                            &archive_path,
+                            &display_name,
+                            &db_manager,
+                            batch_size,
+                            num_workers,
+                            db_threads,
+                            &known_ids,
+                        )
+                        .await
                     }
+                    Err(e) => Err(e),
                 };
 
-                let index_result = index_lore_archive(
-                    lore_repo,
-                    &archive_path,
-                    &display_name,
-                    &db_manager,
-                    batch_size,
-                    num_workers,
-                    db_threads,
-                    &known_ids,
-                )
-                .await;
-
-                repack_lore_archive(&args, archive_path, &display_name, &index_result).await;
-
-                match index_result {
-                    Ok(result) => results.push(Ok((display_name, result))),
-                    Err(e) => results.push(Err((display_name, e))),
+                if !args.no_lore_repack && outcome.is_ok() {
+                    repack_candidates.push((archive_path, display_name.clone()));
                 }
+                stats.record_archive_outcome(display_name, shard, outcome);
             }
             // One string per stored email: free it before compaction.
             drop(known_ids);
 
-            // Aggregate results
-            let mut total_new_emails = 0usize;
-            let mut total_emails_all_archives = 0usize;
-            let mut archives_processed = 0usize;
-            let mut archive_reports: Vec<ArchiveReport> = Vec::with_capacity(total_archives);
+            // Retire any superseded older shard git directories whose newer shard
+            // and final tail commits are now 100% indexed.
+            retire_superseded_lore_archives(
+                &lore_base,
+                &stats.shard_statuses,
+                &stats.lists_with_errors,
+                stats.manifest_lists.as_ref(),
+            );
 
-            for result in results {
-                match result {
-                    Ok((name, index_result)) => {
-                        total_new_emails += index_result.new_emails;
-                        total_emails_all_archives += index_result.total_emails;
-                        archives_processed += 1;
-                        archive_reports.push(archive_report(name, &Ok(index_result)));
-                    }
-                    Err((name, e)) => {
-                        total_new_emails += appended_before_failure(&e);
-                        archive_reports.push(failed_archive(name, &e));
-                    }
+            // Defer repacking until after retirement so superseded shards are not
+            // repacked right before removal.
+            for (archive_path, display_name) in repack_candidates {
+                if archive_path.exists() {
+                    repack_lore_archive(&args, archive_path, &display_name).await;
                 }
             }
 
@@ -1701,75 +1918,25 @@ async fn async_main() -> Result<()> {
             println!("Total time: {:.1}s", total_time.as_secs_f64());
             println!(
                 "Archives refreshed: {}/{}",
-                archives_processed, total_archives
+                stats.archives_processed,
+                stats.archive_reports.len()
             );
-            println!("New emails indexed: {}", total_new_emails);
+            println!("New emails indexed: {}", stats.total_new_emails);
             println!(
-                "Total emails across archives: {}",
-                total_emails_all_archives
+                "Total commits across processed archives: {}",
+                stats.total_emails_all_archives
             );
 
-            let failure = lore_failure(&archive_reports, "failed to refresh");
+            let failure = lore_failure(&stats.archive_reports, "failed to refresh");
 
-            if total_new_emails > 0 {
-                println!("\nCompacting lore tables...");
-                match db_manager.compact_lore_tables().await {
-                    Ok(true) => println!("Lore table compaction completed successfully"),
-                    Ok(false) => {}
-                    Err(e) => error!("Failed to compact lore tables: {}", e),
-                }
-
-                println!("\nUpdating FTS indices for lore table...");
-                match db_manager.ensure_lore_fts_indices().await {
-                    Ok(_) => {}
-                    Err(e) => eprintln!("Warning: Failed to ensure FTS indices: {}", e),
-                }
-                match db_manager.optimize_lore_fts_indices().await {
-                    Ok(true) => println!("FTS indices updated successfully"),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("Warning: Failed to optimize FTS indices: {}", e),
-                }
-            }
-
-            // Check for new archives available on lore.kernel.org
-            println!("\nChecking for new lore archives...");
-            match fetch_lore_manifest().await {
-                Ok(manifest) => {
-                    let new_archives =
-                        find_new_lore_archives(&archive_paths, &lore_base, &manifest);
-                    if new_archives.is_empty() {
-                        println!("All tracked mailing lists are up to date.");
-                    } else {
-                        println!(
-                            "\n{}",
-                            "New archives available on lore.kernel.org:".yellow()
-                        );
-                        for (list_name, archive_nums) in &new_archives {
-                            let nums_str: Vec<String> =
-                                archive_nums.iter().map(|n| n.to_string()).collect();
-                            println!("  {}: archive(s) {}", list_name.cyan(), nums_str.join(", "));
-                        }
-                        println!("\nTo add these archives, run:");
-                        for (list_name, archive_nums) in &new_archives {
-                            for num in archive_nums {
-                                println!("  semcode-index --lore {}/{}", list_name, num);
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("Could not check for new archives: {}", e);
-                    println!(
-                        "Note: Could not fetch lore manifest to check for new archives: {}",
-                        e
-                    );
-                }
+            if stats.total_new_emails > 0 {
+                compact_and_optimize_lore_tables(&db_manager).await;
             }
 
             println!("\nTo query this database, run:");
             println!("  semcode --database {}", database_path);
 
-            return finish_lore_run(report, archive_reports, failure);
+            return finish_lore_run(report, stats.archive_reports, failure);
         }
     }
 
@@ -2418,6 +2585,202 @@ mod tests {
             result.unwrap().unwrap_err().to_string(),
             "Failed to fetch manifest: HTTP 503 Service Unavailable"
         );
+    }
+
+    #[test]
+    fn find_new_lore_archives_plans_newer_shards_sorted() {
+        let lore_base = Path::new("/tmp/db/lore");
+        let local_archives = vec![lore_base.join("lkml/18"), lore_base.join("bpf/0")];
+        let manifest = serde_json::json!({
+            "/lkml/git/20.git": {},
+            "/lkml/git/18.git": {},
+            "/lkml/git/19.git": {},
+            "/bpf/git/0.git": {},
+            "/netdev/git/0.git": {},
+            "/git/git/0.git": {},
+        });
+
+        assert_eq!(
+            manifest_list_names(&manifest),
+            HashSet::from(["lkml", "bpf", "netdev", "git"].map(str::to_string))
+        );
+
+        let new_archives = find_new_lore_archives(&local_archives, lore_base, &manifest);
+        assert_eq!(
+            new_archives,
+            vec![(
+                "lkml".to_string(),
+                vec![
+                    (19, "https://lore.kernel.org/lkml/git/19.git".to_string()),
+                    (20, "https://lore.kernel.org/lkml/git/20.git".to_string()),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn retire_superseded_lore_archives_waits_for_error_free_list() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let lore_base = temp_dir.path().join("lore");
+
+        let lkml_18 = lore_base.join("lkml").join("18");
+        let lkml_19 = lore_base.join("lkml").join("19");
+        let lkml_20 = lore_base.join("lkml").join("20");
+        let bpf_0 = lore_base.join("bpf").join("0");
+        let bpf_1 = lore_base.join("bpf").join("1");
+        let custom_0 = lore_base.join("custom-list").join("0");
+        let custom_1 = lore_base.join("custom-list").join("1");
+
+        for dir in [
+            &lkml_18, &lkml_19, &lkml_20, &bpf_0, &bpf_1, &custom_0, &custom_1,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let statuses = vec![
+            LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 18,
+            },
+            LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 20,
+            },
+            LoreShardStatus {
+                list_name: "bpf".to_string(),
+                shard_num: 0,
+            },
+            LoreShardStatus {
+                list_name: "bpf".to_string(),
+                shard_num: 1,
+            },
+            LoreShardStatus {
+                list_name: "custom-list".to_string(),
+                shard_num: 0,
+            },
+            LoreShardStatus {
+                list_name: "custom-list".to_string(),
+                shard_num: 1,
+            },
+        ];
+
+        // Offline run (no manifest): nothing is retired even for error-free lists.
+        retire_superseded_lore_archives(&lore_base, &statuses, &HashSet::new(), None);
+        assert!(bpf_0.exists(), "offline run must not retire shards");
+
+        // Error on lkml blocks lkml retirement without blocking unrelated manifest list bpf,
+        // while non-manifest lists remain untouched.
+        let manifest_lists = HashSet::from(["lkml".to_string(), "bpf".to_string()]);
+        let lists_with_errors = HashSet::from(["lkml".to_string()]);
+        retire_superseded_lore_archives(
+            &lore_base,
+            &statuses,
+            &lists_with_errors,
+            Some(&manifest_lists),
+        );
+        assert!(lkml_18.exists(), "shard 18 must stay when list has errors");
+        assert!(lkml_19.exists(), "shard 19 must stay when list has errors");
+        assert!(lkml_20.exists(), "current shard 20 must stay");
+        assert!(
+            !bpf_0.exists(),
+            "error-free manifest list bpf/0 should retire"
+        );
+        assert!(bpf_1.exists(), "current shard bpf/1 must stay");
+        assert!(custom_0.exists(), "non-manifest list must stay untouched");
+        assert!(custom_1.exists(), "non-manifest list must stay untouched");
+
+        // Once all shards for lkml complete cleanly, its superseded shards are retired.
+        let statuses_complete = vec![
+            LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 18,
+            },
+            LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 19,
+            },
+            LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 20,
+            },
+        ];
+        retire_superseded_lore_archives(
+            &lore_base,
+            &statuses_complete,
+            &HashSet::new(),
+            Some(&manifest_lists),
+        );
+
+        assert!(!lkml_18.exists(), "superseded shard 18 should be retired");
+        assert!(!lkml_19.exists(), "superseded shard 19 should be retired");
+        assert!(lkml_20.exists(), "current shard 20 must be kept");
+        assert!(custom_0.exists(), "non-manifest list must stay untouched");
+    }
+
+    #[test]
+    fn lore_refresh_stats_tracks_incomplete_and_report_outcomes() {
+        let mut stats = LoreRefreshStats::default();
+        stats.record_archive_outcome(
+            "lkml/19".to_string(),
+            Some(LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 19,
+            }),
+            Ok(LoreIndexResult {
+                new_emails: 3,
+                new_commits: 3,
+                total_emails: 10,
+            }),
+        );
+        stats.record_archive_outcome(
+            "bpf/0".to_string(),
+            Some(LoreShardStatus {
+                list_name: "bpf".to_string(),
+                shard_num: 0,
+            }),
+            Ok(LoreIndexResult {
+                new_emails: 0,
+                new_commits: 0,
+                total_emails: 5,
+            }),
+        );
+        stats.record_archive_outcome(
+            "lkml/18".to_string(),
+            Some(LoreShardStatus {
+                list_name: "lkml".to_string(),
+                shard_num: 18,
+            }),
+            Err(LoreIndexIncomplete {
+                stored: 6,
+                appended: 4,
+                unread_commits: 1,
+                ..Default::default()
+            }
+            .into()),
+        );
+
+        assert_eq!(stats.archives_processed, 2);
+        assert_eq!(stats.total_new_emails, 7);
+        assert_eq!(stats.total_emails_all_archives, 15);
+        assert!(stats.lists_with_errors.contains("lkml"));
+        assert!(!stats.lists_with_errors.contains("bpf"));
+        assert_eq!(
+            stats.shard_statuses,
+            vec![
+                LoreShardStatus {
+                    list_name: "lkml".to_string(),
+                    shard_num: 19,
+                },
+                LoreShardStatus {
+                    list_name: "bpf".to_string(),
+                    shard_num: 0,
+                },
+            ]
+        );
+        assert_eq!(stats.archive_reports.len(), 3);
+        assert_eq!(stats.archive_reports[0].outcome, Outcome::Indexed);
+        assert_eq!(stats.archive_reports[1].outcome, Outcome::Current);
+        assert_eq!(stats.archive_reports[2].outcome, Outcome::Failed);
     }
 }
 
